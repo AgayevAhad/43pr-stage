@@ -17,15 +17,51 @@ Scope {
     property bool gridExpanded: false
     property string lastView: ""
     property string errorText: ""
+    property bool autoCaptureStarted: false
     property var session: null
     property var windows: []
     property var workspaces: []
     property var clientGeometry: ({})
+    property var previews: ({})
+    property var currentWindowAddresses: []
+    property var windowsByAddress: ({})
     readonly property int current: monitor?.activeWorkspace?.id ?? 0
     readonly property var currentWindows: windows.filter(window => window.workspace === current)
     readonly property var tasks: currentWindows.filter((window, index, list) => index === list.findIndex(other => other.appId === window.appId))
 
     onCurrentChanged: refresh.restart()
+    onCurrentWindowsChanged: {
+        const addresses = currentWindows.map(window => window.address);
+        if (addresses.join(",") !== currentWindowAddresses.join(","))
+            currentWindowAddresses = addresses;
+    }
+
+    function previewKind(window) {
+        if (!window || window.hidden)
+            return "";
+        const visible = windows.filter(other => other.workspace === window.workspace && !other.hidden && other.tiled);
+        return window.tiled && visible.length === 1 ? "solo" : "split";
+    }
+
+    function rememberPreview(address, pid, result, ratio, kind, size) {
+        const window = windowsByAddress[address];
+        if (!window || window.pid !== pid || previewKind(window) !== kind
+            || String(window.size) !== size || result.url.toString() === "")
+            return;
+        const windowRatio = window.size[0] / window.size[1];
+        if (!Number.isFinite(windowRatio) || !Number.isFinite(ratio)
+            || Math.abs(ratio / windowRatio - 1) > 0.05)
+            return;
+        storePreview(address, pid, result, ratio, kind);
+    }
+
+    function storePreview(address, pid, result, ratio, kind) {
+        const frame = { result, ratio, pid };
+        const previous = previews[address] ?? {};
+        previews = Object.assign({}, previews, {
+            [address]: Object.assign({}, previous, { [kind]: frame, latest: frame, pid })
+        });
+    }
 
     function hoverOpen(view) {
         if (mode === "")
@@ -41,13 +77,15 @@ Scope {
 
     function open(view) {
         const changed = mode !== view;
-        if (changed)
+        if (changed) {
             errorText = "";
+            autoCaptureStarted = false;
+        }
         gridExpanded = false;
         lastView = view;
         mode = view;
-        if (changed && !geometryQuery.running)
-            geometryQuery.running = true;
+        if (changed)
+            refresh.restart();
     }
 
     function close() {
@@ -73,41 +111,33 @@ Scope {
         const tracked = session?.hidden ?? {};
         const nextWindows = [];
         const toplevels = Hyprland.toplevels.values;
+        const toplevelByAddress = ({});
         for (let index = 0; index < toplevels.length; index++) {
             const toplevel = toplevels[index];
-            const raw = toplevel.lastIpcObject ?? {};
-            const address = String(raw.address ?? toplevel.address ?? "").replace(/^(?!0x)(?=[0-9a-f]+$)/i, "0x");
-            const ipc = clientGeometry[address] ?? raw;
-            const hidden = (raw.workspace?.name ?? toplevel.workspace?.name ?? ipc.workspace?.name) === "special:43pr_stage_pilot" && Number(tracked[address]) > 0;
-            const workspace = hidden ? Number(tracked[address]) : Number(toplevel.workspace?.id ?? ipc.workspace?.id);
+            const address = String(toplevel.lastIpcObject?.address ?? toplevel.address ?? "").replace(/^(?!0x)(?=[0-9a-f]+$)/i, "0x");
+            toplevelByAddress[address] = toplevel;
+        }
+        // Match the controller's client list. Toplevels supply preview handles.
+        for (const address of Object.keys(clientGeometry)) {
+            const ipc = clientGeometry[address];
+            const toplevel = toplevelByAddress[address];
+            const hidden = ipc.workspace?.name === "special:43pr_stage_pilot" && Number(tracked[address]) > 0;
+            const workspace = hidden ? Number(tracked[address]) : Number(ipc.workspace?.id);
             if (ipc.mapped === false || !(workspace > 0))
                 continue;
-            const appId = toplevel.wayland?.appId || ipc.initialClass || ipc.class || address;
+            const appId = toplevel?.wayland?.appId || ipc.initialClass || ipc.class || address;
             nextWindows.push({
                 address,
+                pid: ipc.pid,
                 workspace,
                 appId,
                 hidden,
-                title: toplevel.title || ipc.title || appId,
-                wayland: toplevel.wayland,
+                title: ipc.title || toplevel?.title || appId,
+                wayland: toplevel?.wayland ?? null,
                 at: ipc.at,
                 size: ipc.size,
-                active: toplevel === Hyprland.activeToplevel
-            });
-        }
-        for (const address of Object.keys(tracked)) {
-            if (nextWindows.some(window => window.address === address))
-                continue;
-            const cached = windows.find(window => window.address === address);
-            const ipc = clientGeometry[address] ?? {};
-            const appId = ipc.initialClass || ipc.class || cached?.appId || "application-x-executable";
-            nextWindows.push({
-                address,
-                workspace: Number(tracked[address]),
-                appId,
-                title: ipc.title || cached?.title || appId,
-                hidden: true,
-                wayland: null
+                tiled: !ipc.floating && !ipc.pinned && !(ipc.grouped?.length),
+                active: toplevel != null && toplevel === Hyprland.activeToplevel
             });
         }
         const nextWorkspaces = [];
@@ -119,13 +149,40 @@ Scope {
         nextWindows.sort((left, right) => left.address.localeCompare(right.address));
         if (windows.length !== nextWindows.length || nextWindows.some((window, index) => {
             const old = windows[index];
-            return old.address !== window.address || old.workspace !== window.workspace || old.wayland !== window.wayland || old.hidden !== window.hidden || old.appId !== window.appId || old.title !== window.title || String(old.at) !== String(window.at) || String(old.size) !== String(window.size);
-        }))
+            return old.address !== window.address || old.pid !== window.pid || old.workspace !== window.workspace || old.wayland !== window.wayland || old.hidden !== window.hidden || old.tiled !== window.tiled || old.appId !== window.appId || old.title !== window.title || String(old.at) !== String(window.at) || String(old.size) !== String(window.size);
+        })) {
+            const byAddress = ({});
+            for (const window of nextWindows)
+                byAddress[window.address] = window;
+            windowsByAddress = byAddress;
             windows = nextWindows;
+        }
 
         nextWorkspaces.sort((left, right) => left.id - right.id);
         if (workspaces.length !== nextWorkspaces.length || nextWorkspaces.some((workspace, index) => workspace !== workspaces[index]))
             workspaces = nextWorkspaces;
+    }
+
+    readonly property var currentGroups: {
+        const result = [];
+        const groups = session?.groups ?? {};
+        for (const id of Object.keys(groups)) {
+            const group = groups[id];
+            if (group.workspace !== current)
+                continue;
+            const members = group.members.filter(member => {
+                const window = windowsByAddress[member.address];
+                return window?.pid === member.pid && window.workspace === current;
+            });
+            if (members.length < 2)
+                continue;
+            const left = Math.min(...members.map(member => member.at[0]));
+            const top = Math.min(...members.map(member => member.at[1]));
+            const right = Math.max(...members.map(member => member.at[0] + member.size[0]));
+            const bottom = Math.max(...members.map(member => member.at[1] + member.size[1]));
+            result.push({ id, members, left, top, width: right - left, height: bottom - top });
+        }
+        return result;
     }
 
     function select(window, split) {
@@ -145,11 +202,95 @@ Scope {
         switchWorkspace(highest + 1);
     }
 
+    readonly property string controllerPath: decodeURIComponent(
+        Qt.resolvedUrl("windowctl-ui.py").toString().replace(/^file:\/\//, ""))
+
+    function canCaptureRegion(window) {
+        return window != null && (window.tiled || session?.group_floating?.[window.address]?.[1] === window.pid);
+    }
+
     function run(args) {
-        if (previewOnly || action.running)
+        if (previewOnly || action.running || beforeMove.running || fillPreviews.running)
             return;
         errorText = "";
-        action.exec(["python3", decodeURIComponent(Qt.resolvedUrl("windowctl-ui.py").toString().replace(/^file:\/\//, ""))].concat(args));
+        const command = ["python3", controllerPath].concat(args);
+        const captureModes = ["desktop", "solo", "split", "group"];
+        const candidates = args[0] === "ui" && captureModes.includes(args[1])
+            ? currentWindows.filter(window => !window.hidden && canCaptureRegion(window)
+                && !previews[window.address]?.[previewKind(window)]) : [];
+        if (candidates.length === 0) {
+            action.exec(command);
+            return;
+        }
+        beforeMove.commandAfterCapture = command;
+        const captureCommand = ["python3", controllerPath, "snapshots"];
+        for (const window of candidates)
+            captureCommand.push(window.address, String(window.pid));
+        beforeMove.exec(captureCommand);
+    }
+
+    Process {
+        id: beforeMove
+        property var commandAfterCapture: []
+        stdout: StdioCollector { id: capturedFrames }
+        onExited: function (code) {
+            if (code === 0) {
+                try {
+                    for (const frame of JSON.parse(capturedFrames.text)) {
+                        const kind = stage.previewKind(stage.windowsByAddress[frame.address]);
+                        if (kind !== "")
+                            stage.rememberPreview(frame.address, frame.pid, frame, frame.ratio, kind, frame.size);
+                    }
+                } catch (_) {
+                    // Moving windows still works if the compositor cannot capture them.
+                }
+            }
+            action.exec(commandAfterCapture);
+        }
+    }
+
+    readonly property var missingPreviews: currentWindows
+        .filter(window => window.hidden && window.tiled && !previews[window.address]?.solo)
+        .map(window => window.address)
+
+    Timer {
+        interval: 450
+        running: stage.mode === "windows" && !stage.previewOnly && !stage.autoCaptureStarted
+            && stage.missingPreviews.length > 0 && !fillPreviews.running && !action.running && !beforeMove.running
+        onTriggered: {
+            stage.autoCaptureStarted = true;
+            fillPreviews.exec(["python3", stage.controllerPath, "fill-previews",
+                               String(stage.current)].concat(stage.missingPreviews));
+        }
+    }
+
+    Process {
+        id: fillPreviews
+        stderr: StdioCollector { id: fillErrors }
+        stdout: StdioCollector {
+            onStreamFinished: {
+                for (const line of text.trim().split("\n")) {
+                    if (line === "")
+                        continue;
+                    try {
+                        const frame = JSON.parse(line);
+                        if (stage.clientGeometry[frame.address]?.pid === frame.pid)
+                            stage.storePreview(frame.address, frame.pid, frame, frame.ratio, "solo");
+                    } catch (_) {
+                        // Ignore incomplete output from a stopped capture.
+                    }
+                }
+            }
+        }
+        onExited: function (code) {
+            sessionFile.reload();
+            refresh.restart();
+            if (code !== 0) {
+                const message = fillErrors.text.trim() || "Önizləmə çəkilişi tamamlanmadı.";
+                console.warn("Stage preview capture:", message);
+                stage.errorText = message;
+            }
+        }
     }
 
     FileView {
@@ -182,7 +323,12 @@ Scope {
     Timer {
         id: refresh
         interval: 100
-        onTriggered: stage.rebuild()
+        onTriggered: {
+            if (geometryQuery.running)
+                restart();
+            else
+                geometryQuery.running = true;
+        }
     }
     Process {
         id: geometryQuery
@@ -191,13 +337,27 @@ Scope {
             onStreamFinished: {
                 try {
                     const entries = JSON.parse(text);
+                    if (!Array.isArray(entries))
+                        return;
                     const geometry = ({});
-                    for (const client of entries)
-                        geometry[client.address] = client;
+                    for (const client of entries) {
+                        if (/^0x[0-9a-f]+$/i.test(client?.address ?? ""))
+                            geometry[client.address] = client;
+                    }
+                    const retained = Object.assign({}, stage.previews);
+                    let removed = false;
+                    for (const address of Object.keys(retained)) {
+                        if (!geometry[address] || geometry[address].pid !== retained[address].pid) {
+                            delete retained[address];
+                            removed = true;
+                        }
+                    }
+                    if (removed)
+                        stage.previews = retained;
                     stage.clientGeometry = geometry;
                     stage.rebuild();
                 } catch (_) {
-                    stage.clientGeometry = ({});
+                    // Keep the last valid client list if the IPC query fails.
                 }
             }
         }
@@ -215,25 +375,143 @@ Scope {
         }
     }
 
-    component SnapshotView: ScreencopyView {
-        id: snapshot
-        required property bool captureRequested
-        property int attempts: 0
-        live: false
+    readonly property real standardPreviewRatio: 145 / 100
 
-        onCaptureRequestedChanged: {
-            if (captureRequested)
-                attempts = 0;
+    function previewWidth(cardWidth, ratio) {
+        return Math.min(cardWidth - 26, 112 * ratio) * 1.05;
+    }
+
+    component PreviewFrame: Rectangle {
+        id: frame
+        required property real railCenter
+        x: 15
+        y: 6
+        radius: 16
+        antialiasing: true
+        color: "#d51c2530"
+        readonly property real depth: 0.10 / Math.max(1, width)
+        readonly property real vanishingY: railCenter - parent.y - y
+        transform: Matrix4x4 {
+            matrix: Qt.matrix4x4(1, 0, 0, 0, frame.depth * frame.vanishingY, 1, 0, 0,
+                                 0, 0, 1, 0, frame.depth, 0, 0, 1)
         }
-        onCaptureSourceChanged: attempts = 0
+    }
+
+    component SnapshotView: Item {
+        id: snapshot
+        required property var window
+        required property bool captureRequested
+        property bool cropToFill: false
+        property string previewVariant: "latest"
+        clip: cropToFill
+        readonly property var cached: stage.previews[window?.address]?.[previewVariant]
+        readonly property bool showLive: capture.hasContent && readyKey !== "" && readyKey === captureKey
+            && (previewVariant === "latest" || (captureKind === previewVariant && saved.status !== Image.Ready))
+        readonly property bool hasContent: showLive || saved.status === Image.Ready
+        readonly property string captureKind: stage.previewKind(window)
+        readonly property string captureKey: captureRequested && captureKind !== ""
+            ? [window?.address, window?.pid, window?.size, captureKind].join(":") : ""
+        property string readyKey: ""
+
+        onCaptureKeyChanged: {
+            readyKey = "";
+            if (captureKey !== "")
+                settleCapture.restart();
+        }
 
         Timer {
-            interval: 240
-            repeat: true
-            running: snapshot.captureRequested && snapshot.captureSource != null && !snapshot.hasContent && snapshot.attempts < 4
+            id: settleCapture
+            interval: 150
+            onTriggered: snapshot.readyKey = snapshot.captureKey
+        }
+
+        Timer {
+            interval: 360
+            running: snapshot.readyKey !== ""
+                && stage.previews[snapshot.window?.address]?.[snapshot.captureKind] === undefined
             onTriggered: {
-                snapshot.attempts++;
-                snapshot.captureFrame();
+                if (regionCapture.running || !stage.canCaptureRegion(snapshot.window))
+                    return;
+                regionCapture.address = snapshot.window.address;
+                regionCapture.pid = snapshot.window.pid;
+                regionCapture.kind = snapshot.captureKind;
+                regionCapture.key = snapshot.readyKey;
+                regionCapture.exec(["python3", stage.controllerPath, "snapshot", regionCapture.address, String(regionCapture.pid)]);
+            }
+        }
+
+        Process {
+            id: regionCapture
+            property string address: ""
+            property int pid: 0
+            property string kind: ""
+            property string key: ""
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    if (!text || regionCapture.key !== snapshot.readyKey
+                        || stage.previews[regionCapture.address]?.[regionCapture.kind])
+                        return;
+                    try {
+                        const frame = JSON.parse(text);
+                        stage.rememberPreview(regionCapture.address, regionCapture.pid, frame, frame.ratio,
+                                              regionCapture.kind, frame.size);
+                    } catch (_) {
+                        // A missing frame leaves the existing preview in place.
+                    }
+                }
+            }
+        }
+
+        Image {
+            id: saved
+            anchors.fill: parent
+            source: snapshot.cached?.result.url ?? ""
+            fillMode: snapshot.cropToFill ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+            cache: false
+            z: 1
+            visible: !snapshot.showLive
+        }
+
+        Item {
+            anchors.fill: parent
+            opacity: snapshot.showLive ? 1 : 0
+
+            ScreencopyView {
+                id: capture
+                anchors.centerIn: parent
+                readonly property real aspect: sourceSize.height > 0 ? sourceSize.width / sourceSize.height : 0
+                width: aspect > 0 ? Math.min(snapshot.width, snapshot.height * aspect) : snapshot.width
+                height: aspect > 0 ? width / aspect : snapshot.height
+                captureSource: snapshot.readyKey !== "" ? (snapshot.window?.wayland ?? null) : null
+                paintCursor: false
+                live: false
+                property int attempts: 0
+
+                onCaptureSourceChanged: attempts = 0
+                onHasContentChanged: {
+                    if (!hasContent || snapshot.readyKey === "" || !snapshot.window
+                        || width <= 0 || height <= 0)
+                        return;
+                    const address = snapshot.window.address;
+                    const pid = snapshot.window.pid;
+                    const kind = snapshot.captureKind;
+                    const size = String(snapshot.window.size);
+                    const ratio = aspect;
+                    const scale = Math.min(2, 320 / Math.max(width, height));
+                    grabToImage(result => stage.rememberPreview(address, pid, result, ratio, kind, size),
+                                Qt.size(Math.max(1, Math.round(width * scale)),
+                                        Math.max(1, Math.round(height * scale))));
+                }
+
+                Timer {
+                    interval: 240
+                    repeat: true
+                    running: capture.captureSource != null && !capture.hasContent && capture.attempts < 4
+                    onTriggered: {
+                        capture.attempts++;
+                        capture.captureFrame();
+                    }
+                }
             }
         }
     }
@@ -303,16 +581,129 @@ Scope {
                     width: layout.width
                     spacing: 14
                     Repeater {
-                        model: stage.lastView === "windows" ? stage.currentWindows : []
+                        model: stage.lastView === "windows" ? stage.currentGroups : []
+                        delegate: Item {
+                            id: groupCard
+                            readonly property bool stageClickable: true
+                            required property var modelData
+                            width: cards.width
+                            height: groupPreview.height + 16
+                            Accessible.name: modelData.members.map(member =>
+                                stage.windowsByAddress[member.address]?.title ?? "").join(" · ")
+
+                            PreviewFrame {
+                                id: groupPreview
+                                railCenter: cards.height / 2
+                                width: stage.previewWidth(groupCard.width, stage.standardPreviewRatio)
+                                height: width / stage.standardPreviewRatio
+
+                                color: "transparent"
+
+                                Rectangle {
+                                    id: groupMask
+                                    anchors.fill: parent
+                                    radius: groupPreview.radius
+                                    antialiasing: true
+                                    visible: false
+                                    layer.enabled: true
+                                }
+
+                                Item {
+                                    id: groupScreen
+                                    anchors.fill: parent
+                                    readonly property real horizontalScale: width / groupCard.modelData.width
+                                    readonly property real verticalScale: height / groupCard.modelData.height
+                                    layer.enabled: true
+                                    layer.effect: MultiEffect {
+                                        maskEnabled: true
+                                        maskSource: groupMask
+                                        autoPaddingEnabled: false
+                                    }
+
+                                    Repeater {
+                                        model: groupCard.modelData.members
+                                        delegate: Rectangle {
+                                            id: groupTile
+                                            required property var modelData
+                                            readonly property var window: stage.windowsByAddress[modelData.address]
+                                            readonly property real gapInset: 2
+                                            readonly property real tileLeft: modelData.at[0] - groupCard.modelData.left
+                                            readonly property real tileTop: modelData.at[1] - groupCard.modelData.top
+                                            readonly property real tileRight: tileLeft + modelData.size[0]
+                                            readonly property real tileBottom: tileTop + modelData.size[1]
+                                            readonly property real insetLeft: tileLeft > 0 ? gapInset : 0
+                                            readonly property real insetTop: tileTop > 0 ? gapInset : 0
+                                            x: tileLeft * groupScreen.horizontalScale + insetLeft
+                                            y: tileTop * groupScreen.verticalScale + insetTop
+                                            width: Math.max(0, modelData.size[0] * groupScreen.horizontalScale
+                                                - insetLeft - (tileRight < groupCard.modelData.width ? gapInset : 0))
+                                            height: Math.max(0, modelData.size[1] * groupScreen.verticalScale
+                                                - insetTop - (tileBottom < groupCard.modelData.height ? gapInset : 0))
+                                            color: groupSnapshot.hasContent ? "transparent" : "#25303d"
+                                            clip: true
+
+                                            SnapshotView {
+                                                id: groupSnapshot
+                                                anchors.fill: parent
+                                                window: groupTile.window
+                                                cropToFill: true
+                                                previewVariant: "solo"
+                                                captureRequested: false
+                                            }
+                                            Image {
+                                                anchors.left: parent.left
+                                                anchors.bottom: parent.bottom
+                                                anchors.leftMargin: 7
+                                                anchors.bottomMargin: 3
+                                                width: Math.max(0, Math.min(parent.width - 10, parent.height - 6, 18))
+                                                height: width
+                                                source: stage.iconFor(groupTile.window?.appId ?? "application-x-executable")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HoverHandler { id: groupHover }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: stage.run(["ui", "group", groupCard.modelData.id, String(stage.current)])
+                            }
+                            Rectangle {
+                                x: 4
+                                y: 2
+                                width: 23
+                                height: 23
+                                radius: width / 2
+                                visible: groupHover.hovered
+                                color: removeGroup.containsMouse ? "#475469" : "#e2242c38"
+                                Accessible.name: "Qrupu sil"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "×"
+                                    color: "#ffffff"
+                                    font.pixelSize: 17
+                                }
+                                MouseArea {
+                                    id: removeGroup
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: stage.run(["ui", "remove-group", groupCard.modelData.id, String(stage.current)])
+                                }
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: stage.lastView === "windows" ? stage.currentWindowAddresses : []
                         delegate: Item {
                             id: windowCard
                             readonly property bool stageClickable: true
-                            required property var modelData
-                            readonly property real sourceWidth: capture.sourceSize.width > 0 ? capture.sourceSize.width : (Number(modelData.size?.[0]) || 145)
-                            readonly property real sourceHeight: capture.sourceSize.height > 0 ? capture.sourceSize.height : (Number(modelData.size?.[1]) || 100)
-                            readonly property real sourceRatio: sourceWidth / sourceHeight
-                            readonly property real previewWidth: Math.min(width - 26, 112 * sourceRatio) * 1.05
-                            readonly property real previewHeight: previewWidth / sourceRatio
+                            required property string modelData
+                            readonly property var window: stage.windowsByAddress[modelData]
+                            readonly property real previewWidth: stage.previewWidth(width, stage.standardPreviewRatio)
+                            readonly property real previewHeight: previewWidth / stage.standardPreviewRatio
                             width: cards.width
                             height: previewHeight + 16
 
@@ -320,42 +711,30 @@ Scope {
                                 id: roundedMask
                                 width: surface.width
                                 height: surface.height
-                                radius: 9
+                                radius: surface.radius
                                 antialiasing: true
                                 visible: false
                                 layer.enabled: true
                             }
 
-                            Rectangle {
+                            PreviewFrame {
                                 id: surface
-                                x: 15
-                                y: 6
-                                readonly property real vanishingY: cards.height / 2 - windowCard.y - y
-                                readonly property real depth: 0.10 / Math.max(1, width)
-                                transform: Matrix4x4 {
-                                    matrix: Qt.matrix4x4(1, 0, 0, 0, surface.depth * surface.vanishingY, 1, 0, 0, 0, 0, 1, 0, surface.depth, 0, 0, 1)
-                                }
+                                railCenter: cards.height / 2
                                 width: windowCard.previewWidth
                                 height: windowCard.previewHeight
-                                color: "#d51c2530"
-                                clip: true
-                                layer.enabled: true
-                                layer.effect: MultiEffect {
-                                    maskEnabled: true
-                                    maskSource: roundedMask
-                                    shadowEnabled: true
-                                    shadowColor: "#68071119"
-                                    shadowBlur: 0.65
-                                    shadowVerticalOffset: 2
-                                }
 
                                 SnapshotView {
                                     id: capture
                                     anchors.fill: parent
-                                    captureSource: windowCard.modelData.wayland
-                                    paintCursor: false
-                                    captureRequested: stage.mode === "windows" && !windowCard.modelData.hidden
-                                    opacity: hasContent ? 1 : 0
+                                    window: windowCard.window
+                                    previewVariant: "solo"
+                                    layer.enabled: hasContent
+                                    layer.effect: MultiEffect {
+                                        maskEnabled: true
+                                        maskSource: roundedMask
+                                        autoPaddingEnabled: false
+                                    }
+                                    captureRequested: stage.mode === "windows" && window != null && !window.hidden
                                 }
                                 Text {
                                     anchors.centerIn: parent
@@ -365,7 +744,7 @@ Scope {
                                     font.pixelSize: 11
                                     elide: Text.ElideRight
                                     visible: !capture.hasContent
-                                    text: windowCard.modelData.title
+                                    text: windowCard.window?.title ?? ""
                                 }
                             }
 
@@ -374,13 +753,16 @@ Scope {
                                 y: surface.y + surface.height - height + 6
                                 width: 30
                                 height: 30
-                                source: stage.iconFor(windowCard.modelData.appId)
+                                source: stage.iconFor(windowCard.window?.appId ?? "application-x-executable")
                             }
-                            Accessible.name: modelData.title
+                            Accessible.name: window?.title ?? ""
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: mouse => stage.select(windowCard.modelData, (mouse.modifiers & Qt.ControlModifier) !== 0)
+                                onClicked: mouse => {
+                                    if (windowCard.window)
+                                        stage.select(windowCard.window, (mouse.modifiers & Qt.ControlModifier) !== 0);
+                                }
                             }
                         }
                     }
@@ -390,9 +772,9 @@ Scope {
                         width: cards.width
                         columns: stage.gridExpanded ? Math.max(1, Math.ceil(Math.sqrt(stage.workspaces.length))) : 1
                         spacing: 14
-                        readonly property int rows: Math.max(1, Math.ceil(stage.workspaces.length / columns))
+                        readonly property int workspaceRows: Math.max(1, Math.ceil(stage.workspaces.length / columns))
                         readonly property real cellWidth: (width - (columns - 1) * spacing) / columns
-                        readonly property real cellHeight: stage.gridExpanded ? Math.max(90, (layout.height - 60 - (rows - 1) * spacing) / rows) : 124
+                        readonly property real cellHeight: stage.gridExpanded ? Math.max(90, (layout.height - 60 - (workspaceRows - 1) * spacing) / workspaceRows) : 124
 
                         Repeater {
                             model: stage.lastView === "workspaces" ? stage.workspaces : []
@@ -448,10 +830,8 @@ Scope {
                                             SnapshotView {
                                                 id: tileCapture
                                                 anchors.fill: parent
-                                                captureSource: rectangle.modelData.wayland ?? null
+                                                window: rectangle.modelData
                                                 captureRequested: stage.mode === "workspaces"
-                                                paintCursor: false
-                                                opacity: hasContent ? 1 : 0
                                             }
                                             Image {
                                                 anchors.centerIn: parent
@@ -482,7 +862,7 @@ Scope {
                                                 width: 21
                                                 height: 21
                                                 source: stage.iconFor(modelData.appId)
-                                                Accessible.name: modelData.title + " (gizli)"
+                                                Accessible.name: (modelData.title ?? "") + " (gizli)"
                                             }
                                         }
                                     }
@@ -520,6 +900,13 @@ Scope {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: stage.mode === "workspaces" ? stage.newWorkspace() : stage.run(["ui", "restore", String(stage.current)])
                         }
+                    }
+                    Text {
+                        width: cards.width
+                        visible: stage.mode === "windows" && fillPreviews.running
+                        text: "Önizləmələr çəkilir…"
+                        horizontalAlignment: Text.AlignHCenter
+                        color: "#eef3fc"
                     }
                     Text {
                         width: cards.width
